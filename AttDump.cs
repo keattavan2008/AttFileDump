@@ -81,7 +81,6 @@ namespace AttFileDump
         // Shared settings set from PML. Null = not set: the XML value (or the default) is used.
         private string _logDirectoryOverride;
         private string _logLevelOverride;
-        private string _seqServerUrlOverride;
         private string _statusHubUrlOverride;
         private string _statusHubAccessTokenOverride;
 
@@ -143,7 +142,6 @@ namespace AttFileDump
             // Log level and the shared logging / status settings
             _logDirectoryOverride = that._logDirectoryOverride;
             _logLevelOverride = that._logLevelOverride;
-            _seqServerUrlOverride = that._seqServerUrlOverride;
             _statusHubUrlOverride = that._statusHubUrlOverride;
             _statusHubAccessTokenOverride = that._statusHubAccessTokenOverride;
         }
@@ -193,12 +191,6 @@ namespace AttFileDump
 
         /// <summary>Overrides LogDirectory from the XML. Default: the output directory.</summary>
         [PMLNetCallable()] public void SetLogDirectory(string dir) { _logDirectoryOverride = dir; }
-
-        /// <summary>
-        /// No longer used: logs go to the status hub, which forwards them to Seq (set on the hub).
-        /// Kept so existing macros do not fail; the run logs a warning when it is called.
-        /// </summary>
-        [PMLNetCallable()] public void SetSeqServerUrl(string url) { _seqServerUrlOverride = url ?? string.Empty; }
 
         /// <summary>Overrides StatusHub/Url from the XML; an empty value switches the hub off.</summary>
         [PMLNetCallable()] public void SetStatusHubUrl(string url) { _statusHubUrlOverride = url; }
@@ -404,9 +396,6 @@ namespace AttFileDump
 
             if (!string.IsNullOrWhiteSpace(_logDirectoryOverride)) settings.LogDirectory = _logDirectoryOverride;
             if (_logLevelOverride != null) settings.LogLevel = _logLevelOverride;
-            if (_seqServerUrlOverride != null)
-                notes.Add("SetSeqServerUrl is no longer used and was ignored: logs go to the status hub, which " +
-                          "forwards them to Seq. Remove the call from the macro and set Seq on the hub.");
             if (_statusHubUrlOverride != null) settings.StatusHubUrl = _statusHubUrlOverride;
             if (_statusHubAccessTokenOverride != null) settings.StatusHubAccessToken = _statusHubAccessTokenOverride;
 

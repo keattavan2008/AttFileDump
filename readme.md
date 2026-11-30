@@ -114,7 +114,6 @@ PML can override each value (the PML value wins over the XML):
 | `SetLogLevelName('Debug')` | `LogLevel` |
 | `SetLogLevel(INTEGER)` | `LogLevel`, kept for existing macros: 0 = Debug, 1 = Information, 2 = Warning, 3 = Error |
 | `SetLogDirectory('C:\Logs')` | `LogDirectory` |
-| `SetSeqServerUrl(...)` | No longer used; ignored with a warning (Seq is set on the status hub) |
 | `SetStatusHubUrl(...)`, `SetStatusHubAccessToken(...)` | `StatusHub/Url`, `StatusHub/AccessToken` |
 
 In the AVEVA Status Monitor, each `ExecuteExtraction()` call is one run of source **AttFileDump**:
