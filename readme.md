@@ -31,7 +31,7 @@ By shifting the heavy lifting—such as database traversal, string manipulation,
 **Shared library and its dependencies** (restored and copied to `bin\Release` by the build):
 - `AvevaAddins.Common.dll`
 - `Serilog.dll` (assembly 2.0.0.0, Serilog 2.10/2.11) and `Serilog.Sinks.File.dll` (5.0.0.0). E3D 3.1 does not ship Serilog.
-- Only when Seq is used: `Serilog.Sinks.Seq.dll`, `Serilog.Sinks.PeriodicBatching.dll`, `Serilog.Formatting.Compact.dll`
+- No Seq DLLs: logs go to the status hub, which forwards them to Seq.
 - `Newtonsoft.Json.dll` 13 is shipped by E3D 3.1; do not overwrite E3D's copy.
 
 > Serilog 4.x is deliberately **not** used: it needs newer `System.Diagnostics.DiagnosticSource`,
@@ -91,7 +91,6 @@ Two files, both next to the DLLs in the add-in folder and found automatically:
   <LogDirectory>C:\Temp\AVEVA\Logs</LogDirectory>      <!-- empty = the output directory -->
   <StateDirectory>C:\Temp\AVEVA\State</StateDirectory>  <!-- empty = C:\Temp\AVEVA\State -->
   <LogLevel>Information</LogLevel>                       <!-- Verbose, Debug, Information, Warning, Error, Fatal -->
-  <SeqServerUrl>http://seq-server:5341</SeqServerUrl>    <!-- empty = Seq off -->
   <StatusHub>
     <Url>http://status-hub:5080/api/status</Url>         <!-- empty = hub off -->
     <AccessToken>this server's publisher token</AccessToken>
@@ -104,8 +103,8 @@ AttFileDump only (older all-in-one XML files keep working that way). The log sta
 used and the effective values.
 
 A wrong value never stops the export: an unknown log level falls back to Information, an unusable
-log folder falls back to the output folder (then `C:\temp`), and an empty or unreachable Seq or
-hub only writes a log line. If `AccessToken` is empty, the environment variable
+log folder falls back to the output folder (then `C:\temp`), and an empty or unreachable hub
+only writes a log line. If `AccessToken` is empty, the environment variable
 `ATTFILEDUMP_STATUSHUB_TOKEN` is used.
 
 PML can override each value (the PML value wins over the XML):
@@ -115,7 +114,7 @@ PML can override each value (the PML value wins over the XML):
 | `SetLogLevelName('Debug')` | `LogLevel` |
 | `SetLogLevel(INTEGER)` | `LogLevel`, kept for existing macros: 0 = Debug, 1 = Information, 2 = Warning, 3 = Error |
 | `SetLogDirectory('C:\Logs')` | `LogDirectory` |
-| `SetSeqServerUrl('')` | `SeqServerUrl` (empty switches Seq off) |
+| `SetSeqServerUrl(...)` | No longer used; ignored with a warning (Seq is set on the status hub) |
 | `SetStatusHubUrl(...)`, `SetStatusHubAccessToken(...)` | `StatusHub/Url`, `StatusHub/AccessToken` |
 
 In the AVEVA Status Monitor, each `ExecuteExtraction()` call is one run of source **AttFileDump**:
@@ -248,7 +247,7 @@ The behavior of the XML filter is heavily optimized and controlled by `SetStrict
 
 Logs are written by the shared AvevaAddins.Common logger to `LogDirectory` (default: the output
 directory) as `<PROJECT>_AttFileDump_YYYYMMDD.log`, in the same line format as the other add-ins,
-and to Seq when `SeqServerUrl` is set. The logger no longer replaces Serilog's global `Log.Logger`,
+and, Information and up, to the status hub, which forwards them to Seq. The logger no longer replaces Serilog's global `Log.Logger`,
 so it cannot interfere with other components in the E3D process.
 
 The log records:
