@@ -641,6 +641,7 @@ namespace AttFileDump
             AddinCommonSettings settings = BuildSettings(configDocument, notes, out sharedFile);
             AddinLogger logger = StartLogging(_projectCode, settings, notes);
             Log.Target = logger;
+            Status.AttachLogger(logger); // central logs go through the status hub (no-op without a hub)
             StartStatus(settings);
 
             Log.Info("=== Extraction Started === Project={Project} MDB={Mdb} Config={Config}", _projectCode, GetMdbName(),
