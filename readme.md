@@ -93,7 +93,6 @@ Two files, both next to the DLLs in the add-in folder and found automatically:
   <LogLevel>Information</LogLevel>                       <!-- Verbose, Debug, Information, Warning, Error, Fatal -->
   <StatusHub>
     <Url>http://status-hub:5080/api/status</Url>         <!-- empty = hub off -->
-    <AccessToken>this server's publisher token</AccessToken>
   </StatusHub>
 </AvevaAddinsConfig>
 ```
@@ -104,8 +103,12 @@ used and the effective values.
 
 A wrong value never stops the export: an unknown log level falls back to Information, an unusable
 log folder falls back to the output folder (then `C:\temp`), and an empty or unreachable hub
-only writes a log line. If `AccessToken` is empty, the environment variable
-`ATTFILEDUMP_STATUSHUB_TOKEN` is used.
+only writes a log line.
+
+The hub token is not in any file: the add-in folder is on a shared file server. Each AVEVA server
+has its publisher token in the machine environment variable `AVEVA_STATUSHUB_TOKEN` (shared by all
+add-ins on that server; see the AvevaAddins.Common README). Without it, the run logs a warning and
+continues without the hub.
 
 PML can override each value (the PML value wins over the XML):
 
@@ -114,7 +117,7 @@ PML can override each value (the PML value wins over the XML):
 | `SetLogLevelName('Debug')` | `LogLevel` |
 | `SetLogLevel(INTEGER)` | `LogLevel`, kept for existing macros: 0 = Debug, 1 = Information, 2 = Warning, 3 = Error |
 | `SetLogDirectory('C:\Logs')` | `LogDirectory` |
-| `SetStatusHubUrl(...)`, `SetStatusHubAccessToken(...)` | `StatusHub/Url`, `StatusHub/AccessToken` |
+| `SetStatusHubUrl(...)` | `StatusHub/Url` |
 
 In the AVEVA Status Monitor, each `ExecuteExtraction()` call is one run of source **AttFileDump**:
 one progress step per root element (site), the current site and element count, a heartbeat during

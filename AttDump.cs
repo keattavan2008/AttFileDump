@@ -24,7 +24,6 @@ namespace AttFileDump
 
         // Logging and status (shared AvevaAddins.Common library)
         private const string AddinName = "AttFileDump";
-        private const string StatusHubTokenEnvironmentVariable = "ATTFILEDUMP_STATUSHUB_TOKEN";
         private const string DefaultSampleDirectory = @"C:\temp";
         private const string SampleFileName = "AttFileDump.config.xml";
         private const int ElementProgressInterval = 10000;
@@ -39,7 +38,6 @@ namespace AttFileDump
             // Add-in version from this assembly; the host application (E3D 3.1, UE, ...) is
             // detected by the shared library from the running executable.
             SourceVersion = HostApplicationInfo.GetAssemblyVersion(typeof(AttDump).Assembly),
-            AccessTokenEnvironmentVariable = StatusHubTokenEnvironmentVariable,
             Log = Log,
             ClearOnProcessExit = true
         });
@@ -82,7 +80,6 @@ namespace AttFileDump
         private string _logDirectoryOverride;
         private string _logLevelOverride;
         private string _statusHubUrlOverride;
-        private string _statusHubAccessTokenOverride;
 
         // Current run (for progress reporting from inside the hierarchy walk)
         private string _projectCode = "UNKNOWN";
@@ -143,7 +140,6 @@ namespace AttFileDump
             _logDirectoryOverride = that._logDirectoryOverride;
             _logLevelOverride = that._logLevelOverride;
             _statusHubUrlOverride = that._statusHubUrlOverride;
-            _statusHubAccessTokenOverride = that._statusHubAccessTokenOverride;
         }
 
         #region PML Configuration Methods
@@ -194,9 +190,6 @@ namespace AttFileDump
 
         /// <summary>Overrides StatusHub/Url from the XML; an empty value switches the hub off.</summary>
         [PMLNetCallable()] public void SetStatusHubUrl(string url) { _statusHubUrlOverride = url; }
-
-        /// <summary>Overrides StatusHub/AccessToken from the XML.</summary>
-        [PMLNetCallable()] public void SetStatusHubAccessToken(string token) { _statusHubAccessTokenOverride = token; }
 
         #endregion
 
@@ -397,7 +390,6 @@ namespace AttFileDump
             if (!string.IsNullOrWhiteSpace(_logDirectoryOverride)) settings.LogDirectory = _logDirectoryOverride;
             if (_logLevelOverride != null) settings.LogLevel = _logLevelOverride;
             if (_statusHubUrlOverride != null) settings.StatusHubUrl = _statusHubUrlOverride;
-            if (_statusHubAccessTokenOverride != null) settings.StatusHubAccessToken = _statusHubAccessTokenOverride;
 
             notes.AddRange(settings.Normalize());
             return settings;
@@ -454,7 +446,7 @@ namespace AttFileDump
                     stateDirectory, ex.Message);
             }
 
-            Status.ConfigureHub(settings.StatusHubUrl, settings.StatusHubAccessToken); // never throws
+            Status.ConfigureHub(settings.StatusHubUrl); // token from AVEVA_STATUSHUB_TOKEN; never throws
         }
 
         private static string GetProjectCode()
