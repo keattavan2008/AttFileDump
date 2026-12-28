@@ -25,7 +25,7 @@ By shifting the heavy lifting—such as database traversal, string manipulation,
 
 **AVEVA Core Libraries** (copied from the E3D 3.1 installation; the project looks in `C:\Temp\E3D3.1\`, override with `/p:AvevaDllDir=...`):
 - `Aveva.ApplicationFramework.dll`, `Aveva.ApplicationFramework.Presentation.dll`
-- `Aveva.Core.Database.dll`, `Aveva.Core.Database.Filters.dll`, `Aveva.Core.Presentation.dll`
+- `Aveva.Core.Database.dll`, `Aveva.Core.Database.Filters.dll`, `Aveva.Core.Geometry.dll`, `Aveva.Core.Presentation.dll`
 - `PMLNet.dll`, `PMLNetUtilities.dll`
 
 **Shared library and its dependencies** (restored and copied to `bin\Release` by the build):
@@ -115,7 +115,7 @@ PML can override each value (the PML value wins over the XML):
 | PML method | Overrides |
 | :--- | :--- |
 | `SetLogLevelName('Debug')` | `LogLevel` |
-| `SetLogLevel(INTEGER)` | `LogLevel`, kept for existing macros: 0 = Debug, 1 = Information, 2 = Warning, 3 = Error |
+| `SetLogLevel(REAL)` | `LogLevel`: 0 = Debug, 1 = Information, 2 = Warning, 3 = Error |
 | `SetLogDirectory('C:\Logs')` | `LogDirectory` |
 | `SetStatusHubUrl(...)` | `StatusHub/Url` |
 
@@ -147,6 +147,11 @@ endhandle
   !exporter.AddElementToExport('/SITE-PIPING-AREA01')
   !exporter.AddElementToExport('/SITE-EQUIP-AREA01')
 
+  -- Use this instead of AddElementToExport for an element that needs another file name, e.g. the
+  -- name of the matching RVM. Writes OW4-PIPING.txt (no prefix added). Elements with the same file
+  -- name go into one file.
+  -- !exporter.AddElementToFile('/SITE-PIPING-AREA01', 'OW4-PIPING')
+
   -- Alternative to 2.
   -- using the CE
   -- !exporter.SetUseCe(true) $* this is used to extract current element only
@@ -172,32 +177,57 @@ endhandle
   -- FALSE = Elements NOT in the XML dump ALL their default attributes.
   !exporter.SetStrictXmlMode(false)
 
+  -- Attribute names as in ATTLIST (Description, Function, Purpose). false = DESC, FUNC, PURP
+  !exporter.SetFullAttributeNames(true) $* default
+
   -- 6. Logging (optional; overrides LogLevel in the XML, default Information)
   !exporter.SetLogLevelName('Warning')
 
   -- 7. Execute Extraction
+  --    The handle must directly follow the call: it only sees errors of the line before it.
   $P Starting high-speed attribute extraction...
   !exporter.ExecuteExtraction()
-
-  -- Optional, to use before extraction on which method to use.
-  -- 8. Generate Sample XML File
-  !exporter.GenerateSampleXml()                          $* writes C:\temp\AttFileDump.config.xml (+ AvevaAddins.Common.config.xml if missing)
-  !exporter.GenerateSampleXmlTo('C:\temp\E3D_Exports')   $* folder or .xml file name; created if missing
-
   handle any
     $P Extraction encountered an error: $!!error.text
   elsehandle none
     $P Extraction completed successfully. Check the log for details.
   endhandle
+
+  -- Optional: write a sample XML file to start from (not needed for an export)
+  -- !exporter.GenerateSampleXml()                          $* writes C:\temp\AttFileDump.config.xml (+ AvevaAddins.Common.config.xml if missing)
+  -- !exporter.GenerateSampleXmlTo('C:\temp\E3D_Exports')   $* folder or .xml file name; created if missing
 ```
 
 ### What is exported, and what happens on errors
 
 - **Root elements:** `SetUseCe(true)` exports the current element and its members (or every site
-  when the CE is WORLD). `AddElementToExport(...)` exports each named element and its members. A
-  name inside another selected element gets no separate file (it is already in its owner's file).
+  when the CE is WORLD). `AddElementToExport(...)` exports each named element (site, zone,
+  pipe, ...) and its members to its own file. When a site and one of its zones are both added, the
+  zone gets its own file and is also in the site's file. Only when both go to the same file is the
+  zone not written a second time.
   A name that does not exist is logged and fails the run, after the other elements are exported.
+- **Element types:** with `IncludedElements` in the XML, only the listed types are exported. An
+  element of any other type is left out **with everything below it**, so list the owners too (`HVAC`
+  for ducts). The log ends with one warning that counts the types left out. A root element whose own
+  type is not listed fails, and its previous file is kept.
+- **Element types with `MEM`:** `BRAN MEM` means every direct member of a `BRAN`, whatever its type.
+  It works in `<Type>BRAN MEM</Type>` (what to export) and in `<Element type="BRAN MEM">` (attributes
+  for those members). The owner itself must be listed too: `BRAN MEM` does not include `BRAN`. When
+  rules overlap, the element type wins, then `MEM`, then `IncludedAttributes`.
+- **Assigned file names:** `AddElementToFile` replaces the element name as file name; other elements
+  keep their own name. With `SetSingleFileOutput(true)` it is ignored: everything goes into one file. If one
+  element in a shared file fails, the whole previous file is kept.
+- **`Attribute` or `Expression`:** use `<Attribute>` for a single attribute of the element itself and
+  `<Expression>` for anything else, such as `PURP OF SITE`. Under `IncludedAttributes` an entry applies to all
+  element types; under `<Element type="EQUI">` only to `EQUI`.
+- **P-point bores:** `<Attribute>P1BORE</Attribute>` (P2BORE, P3BORE, ...) writes the bore of that
+  p-point. Put them under `<Element type="BRAN MEM">`, so they are only read for branch members.
+- **Line breaks** inside a value are written as a space, so every attribute stays on one line.
+- **Attributes from the XML:** the log ends with the number of values written per entry, and a
+  warning with the reason for each entry that is not in the output.
 - **Files:** each file is written as `<name>.txt.tmp` and renamed to `<name>.txt` when complete.
+  When several elements would get the same file name (`/A/B` and `/A:B`), each gets its reference
+  number added, e.g. `A_B_123_456.txt`, and the log has a warning. An older `A_B.txt` is not deleted.
 - **A failing site** is logged and the export continues with the next site. That site's previous
   file is kept and its partial output stays in the `.tmp` file. At the end, `ExecuteExtraction()`
   raises an error listing the failed sites, so the PML `handle` block sees it.
@@ -232,7 +262,8 @@ Example `ExportConfig.xml`:
   <Element type="EQUIPMENT">
     <Attribute>NAME</Attribute>
     <Attribute>DESC</Attribute>
-    <Attribute alias="Site Name">name of Site</Attribute>
+    <Expression alias="Site Name">NAME OF SITE</Expression>
+    <Expression alias="Site Purpose">PURP OF SITE</Expression>
   </Element>
 </AttDumpConfig>
 ```

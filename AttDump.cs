@@ -5,7 +5,6 @@ using System.IO;
 using System.Linq;
 using System.Runtime.ExceptionServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Aveva.Core.PMLNet;
 using Aveva.Core.Database;
@@ -42,9 +41,10 @@ namespace AttFileDump
             ClearOnProcessExit = true
         });
 
-        // Compiled Regex and HashSets for maximum loop performance
-        private static readonly Regex SafeNameRegex = new Regex(@"[/\\?%*:|""<>]+", RegexOptions.Compiled);
+        // HashSet for maximum loop performance
         private static readonly HashSet<string> IgnoreValues = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "unset", "=0/0" };
+
+        private static readonly char[] LineBreaks = { '\r', '\n' };
 
         // Statically cache indent strings to prevent thousands of memory allocations
         private static readonly string[] Indents = Enumerable.Range(0, 50).Select(i => new string(' ', i)).ToArray();
@@ -61,20 +61,35 @@ namespace AttFileDump
         private string _filePrefix = "";
         private string _nameDelimiter = "_";
         private bool _singleFileOutput;
+        private bool _fullAttributeNames = true;
+        // Element name -> output file name, for elements added with AddElementToFile
+        private readonly Dictionary<string, string> _elementFileNames = new Dictionary<string, string>();
 
         // XML Configuration Parameters
         private string _xmlConfigPath = "";      // set from PML; empty = AttFileDump.config.xml next to the DLL
         private string _resolvedConfigPath = ""; // file actually used by the current run (empty = none)
         private bool _strictXmlMode;
+        // Rules per element type, and per owner type for "BRAN MEM". A null alias = the attribute's own name.
         private Dictionary<DbElementType, Dictionary<string, string>> _xmlFilter;
+        private readonly Dictionary<DbElementType, Dictionary<string, string>> _memberFilter = new Dictionary<DbElementType, Dictionary<string, string>>();
         private readonly HashSet<DbElementType> _includedElements = new HashSet<DbElementType>();
+        private readonly HashSet<DbElementType> _includedMembersOf = new HashSet<DbElementType>();
+        // What happened to each attribute and expression from the XML
+        private readonly Dictionary<string, XmlEntryStats> _xmlEntries = new Dictionary<string, XmlEntryStats>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<DbAttribute> _excludedAttributes = new HashSet<DbAttribute>();
         private readonly Dictionary<string, string> _globalAttributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         private readonly HashSet<string> _elementNames = new HashSet<string>();
 
+        // Elements left out because their type is not in IncludedElements (their members are left out too)
+        private readonly Dictionary<DbElementType, int> _prunedTypes = new Dictionary<DbElementType, int>();
+
         // Caching structures
-        private readonly Dictionary<DbElementType, TypeExportProfile> _attributeCache = new Dictionary<DbElementType, TypeExportProfile>();
+        // Key: element type + owner type (null unless there are rules for the owner's members)
+        private readonly Dictionary<(DbElementType, DbElementType), TypeExportProfile> _attributeCache =
+            new Dictionary<(DbElementType, DbElementType), TypeExportProfile>();
+        private readonly Dictionary<DbElementType, int> _exportedTypes = new Dictionary<DbElementType, int>();
+        private int _duplicates; // elements left out because their reference was already exported
 
         // Shared settings set from PML. Null = not set: the XML value (or the default) is used.
         private string _logDirectoryOverride;
@@ -92,25 +107,37 @@ namespace AttFileDump
             public readonly DbExpression DbExpr;
             public readonly string ExportName;
             public bool IsExpression => DbExpr != null;
-            public ExportItem(DbAttribute attr, string exportName) { DbAttr = attr; DbExpr = null; ExportName = exportName; }
-            public ExportItem(DbExpression expr, string exportName) { DbAttr = null; DbExpr = expr; ExportName = exportName; }
+            /// <summary>P-point number, for PPBORE only.</summary>
+            public readonly DbQualifier Point;
+            /// <summary>Null for an attribute that does not come from the XML.</summary>
+            public readonly XmlEntryStats Stats;
+            public ExportItem(DbAttribute attr, string exportName, XmlEntryStats stats, DbQualifier point = null) { DbAttr = attr; DbExpr = null; ExportName = exportName; Stats = stats; Point = point; }
+            public ExportItem(DbExpression expr, string exportName, XmlEntryStats stats) { DbAttr = null; DbExpr = expr; ExportName = exportName; Stats = stats; Point = null; }
+        }
+
+        private class XmlEntryStats
+        {
+            public int Written;
+            public int Failed;
+            public string Reason; // first problem
+        }
+
+        /// <summary>One output file with the root elements written to it.</summary>
+        private class OutputFile
+        {
+            public string Name;
+            public readonly List<DbElement> Roots = new List<DbElement>();
         }
 
         private class TypeExportProfile
         {
             public readonly List<ExportItem> Attributes = new List<ExportItem>();
             public int MaxNameLength;
-            public bool SuppressPseudos;
         }
 
         // Dynamic Skip Logic
         private string _skipAttributeName = "";
         private HashSet<string> _skipValues = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        // Pre-resolved system attributes
-        private DbAttribute _dtxrAttr;
-        private DbAttribute _mtxxAttr;
-        private DbAttribute _flnnAttr;
 
         [PMLNetCallable()]
         public AttDump() { }
@@ -127,6 +154,7 @@ namespace AttFileDump
             _filePrefix = that._filePrefix;
             _nameDelimiter = that._nameDelimiter;
             _singleFileOutput = that._singleFileOutput;
+            _fullAttributeNames = that._fullAttributeNames;
             _xmlConfigPath = that._xmlConfigPath;
             _strictXmlMode = that._strictXmlMode;
             _skipAttributeName = that._skipAttributeName;
@@ -135,6 +163,8 @@ namespace AttFileDump
 
             _elementNames.Clear();
             foreach (string name in that._elementNames) _elementNames.Add(name);
+            _elementFileNames.Clear();
+            foreach (KeyValuePair<string, string> pair in that._elementFileNames) _elementFileNames[pair.Key] = pair.Value;
 
             // Log level and the shared logging / status settings
             _logDirectoryOverride = that._logDirectoryOverride;
@@ -149,7 +179,25 @@ namespace AttFileDump
         [PMLNetCallable()] public void SetExportUnsets(bool export) { _exportUnsets = export; }
         [PMLNetCallable()] public void SetExportTube(bool export) { _exportTube = export; }
         [PMLNetCallable()] public void AddElementToExport(string elementName) { if (!string.IsNullOrEmpty(elementName)) _elementNames.Add(elementName); }
-        [PMLNetCallable()] public void ClearElements() { _elementNames.Clear(); }
+        [PMLNetCallable()] public void ClearElements() { _elementNames.Clear(); _elementFileNames.Clear(); }
+
+        /// <summary>
+        /// Exports the element to a file with this name instead of the element name, e.g. OW4-PIPING writes
+        /// OW4-PIPING.txt. No prefix is added. A folder, .rvm or .txt in the name is ignored, so the name of
+        /// an .rvm file can be passed as it is. Elements with the same file name go into one file.
+        /// Not used with SetSingleFileOutput(true).
+        /// </summary>
+        [PMLNetCallable()]
+        public void AddElementToFile(string elementName, string fileName)
+        {
+            if (string.IsNullOrEmpty(elementName)) return;
+            _elementNames.Add(elementName);
+            if (string.IsNullOrWhiteSpace(fileName)) _elementFileNames.Remove(elementName);
+            else _elementFileNames[elementName] = fileName;
+        }
+
+        /// <summary>True (default) = full names as in the PML ATTLIST (Description); false = abbreviated (DESC).</summary>
+        [PMLNetCallable()] public void SetFullAttributeNames(bool full) { _fullAttributeNames = full; }
 
         [PMLNetCallable()] public void SetOutputDirectory(string dir) { _outputDirectory = dir; }
         [PMLNetCallable()] public void SetFilePrefix(string prefix) { _filePrefix = prefix; }
@@ -166,13 +214,13 @@ namespace AttFileDump
         [PMLNetCallable()] public void AddSkipValue(string triggerValue) { if (!string.IsNullOrEmpty(triggerValue)) _skipValues.Add(triggerValue); }
 
         /// <summary>
-        /// Kept for existing macros: 0 = Debug, 1 = Information, 2 = Warning, 3 = Error.
-        /// Overrides LogLevel from the XML. New macros can use SetLogLevelName.
+        /// 0 = Debug, 1 = Information, 2 = Warning, 3 = Error. Overrides LogLevel from the XML.
+        /// The argument is a double because PML passes a REAL as a double.
         /// </summary>
         [PMLNetCallable()]
-        public void SetLogLevel(int level)
+        public void SetLogLevel(double level)
         {
-            switch (level)
+            switch (Math.Round(level))
             {
                 case 0: _logLevelOverride = "Debug"; break;
                 case 1: _logLevelOverride = "Information"; break;
@@ -227,7 +275,11 @@ namespace AttFileDump
     <Type>PIPE</Type>
     <Type>EQUI</Type>
     <Type>STRU</Type>
+    <Type>REST</Type>
+    <Type>HANG</Type>
+    <Type>HVAC</Type>
     <Type>BRAN</Type>
+    <Type>TUBI</Type>
     <Type>ATTA</Type>
     <Type>BEND</Type>
     <Type>BRCO</Type>
@@ -263,7 +315,7 @@ namespace AttFileDump
     <Type>SUBE</Type>
     <Type>FRMW</Type>
     <Type>SBFR</Type>
-    <Type>FLOO</Type>
+    <Type>FLOOR</Type>
     <Type>FITT</Type>
     <Type>GWALL</Type>
     <Type>SCTN</Type>
@@ -278,7 +330,15 @@ namespace AttFileDump
     <Type>RTOR</Type>
     <Type>REVO</Type>
     <Type>CYLI</Type>
+    <Type>SLCY</Type>
+    <Type>CTOR</Type>
+    <Type>DISH</Type>
+    <Type>SNOU</Type>
+    <Type>PYRA</Type>
     <Type>SUBS</Type>
+    <!-- ""BRAN MEM"" = every member of a branch, whatever its type:
+    <Type>BRAN MEM</Type>
+    -->
   </IncludedElements>
 
   <ExcludedAttributes>
@@ -366,6 +426,12 @@ namespace AttFileDump
   <Element type=""EQUI"">
     <Expression alias=""Site Purpose"">Purpose OF SITE</Expression>
   </Element>
+
+  <!-- Rules for every member of an owner type, whatever the member type:
+  <Element type=""BRAN MEM"">
+    <Expression alias=""Pipe Name"">NAME OF PIPE</Expression>
+  </Element>
+  -->
 </AttDumpConfig>";
             File.WriteAllText(samplePath, xmlContent);
             AddinConfigFiles.WriteSharedSample(Path.GetDirectoryName(Path.GetFullPath(samplePath)));
@@ -479,7 +545,10 @@ namespace AttFileDump
         private void LoadXmlConfig(XDocument doc)
         {
             _xmlFilter = null;
+            _memberFilter.Clear();
             _includedElements.Clear();
+            _includedMembersOf.Clear();
+            _xmlEntries.Clear();
             _excludedAttributes.Clear();
             _globalAttributes.Clear();
 
@@ -492,49 +561,49 @@ namespace AttFileDump
                 var includedElementsNode = doc.Descendants("IncludedElements").FirstOrDefault();
                 if (includedElementsNode != null)
                 {
+                    var unknownTypes = new List<string>();
                     foreach (var child in includedElementsNode.Elements())
                     {
                         string typeStr = child.Value;
-                        if (!string.IsNullOrEmpty(typeStr))
-                        {
-                            try { _includedElements.Add(DbElementType.GetElementType(typeStr)); }
-                            catch (Exception) { Log.Warn("Could not load included element type: {ElementType}", typeStr); }
-                        }
+                        if (string.IsNullOrWhiteSpace(typeStr)) continue;
+
+                        DbElementType includedType = ResolveElementType(ElementTypeName.Parse(typeStr, out bool members));
+                        if (includedType is null) unknownTypes.Add(typeStr.Trim());
+                        else if (members) _includedMembersOf.Add(includedType);
+                        else _includedElements.Add(includedType);
                     }
+
+                    if (unknownTypes.Count > 0)
+                        Log.Warn("Unknown element types in IncludedElements are ignored: {ElementTypes}", string.Join(", ", unknownTypes));
+                    // An empty list means "export everything", the opposite of what was configured.
+                    if (unknownTypes.Count > 0 && _includedElements.Count + _includedMembersOf.Count == 0)
+                        throw new InvalidDataException("none of the types in IncludedElements is known");
                 }
 
                 var excludedAttributesNode = doc.Descendants("ExcludedAttributes").FirstOrDefault();
                 if (excludedAttributesNode != null)
                 {
+                    // One line for all: a project without these UDAs would otherwise log dozens.
+                    var unknownAttributes = new List<string>();
                     foreach (var child in excludedAttributesNode.Elements())
                     {
                         string attrStr = child.Value;
-                        if (!string.IsNullOrEmpty(attrStr))
-                        {
-                            try { _excludedAttributes.Add(DbAttribute.GetDbAttribute(attrStr)); }
-                            catch (Exception) { Log.Warn("Could not load excluded attribute: {Attribute}", attrStr); }
-                        }
+                        if (string.IsNullOrWhiteSpace(attrStr)) continue;
+
+                        DbAttribute excluded = ResolveAttribute(attrStr);
+                        if (excluded is null) unknownAttributes.Add(attrStr.Trim());
+                        else _excludedAttributes.Add(excluded);
                     }
+
+                    if (unknownAttributes.Count > 0)
+                        Log.Warn("Attributes in ExcludedAttributes that do not exist in this project are ignored: {Attributes}",
+                            string.Join(", ", unknownAttributes));
                 }
 
                 var includedAttributesNode = doc.Descendants("IncludedAttributes").FirstOrDefault();
                 if (includedAttributesNode != null)
                 {
-                    foreach (var att in includedAttributesNode.Elements())
-                    {
-                        if (att.Name == "Attribute")
-                        {
-                            string originalName = att.Value;
-                            string alias = att.Attribute("alias")?.Value ?? originalName.ToUpper();
-                            _globalAttributes[originalName] = alias;
-                        }
-                        else if (att.Name == "Expression")
-                        {
-                            string exprStr = att.Value;
-                            string alias = att.Attribute("alias")?.Value ?? exprStr;
-                            _globalAttributes["EXP:" + exprStr] = alias;
-                        }
-                    }
+                    ReadRules(includedAttributesNode, _globalAttributes);
                 }
 
                 foreach (var el in doc.Descendants("Element"))
@@ -542,9 +611,8 @@ namespace AttFileDump
                     string typeStr = el.Attribute("type")?.Value;
                     if (string.IsNullOrEmpty(typeStr)) continue;
 
-                    DbElementType type;
-                    try { type = DbElementType.GetElementType(typeStr); }
-                    catch (Exception)
+                    DbElementType type = ResolveElementType(ElementTypeName.Parse(typeStr, out bool members));
+                    if (type is null)
                     {
                         // One wrong <Element type> must not drop the rules that follow it.
                         Log.Warn("Could not load element rule: unknown element type {ElementType}; this rule is skipped.", typeStr);
@@ -553,30 +621,40 @@ namespace AttFileDump
 
                     var atts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-                    foreach (var att in el.Elements())
-                    {
-                        if (att.Name == "Attribute")
-                        {
-                            string originalName = att.Value;
-                            string alias = att.Attribute("alias")?.Value ?? originalName.ToUpper();
-                            atts[originalName] = alias;
-                        }
-                        else if (att.Name == "Expression")
-                        {
-                            string exprStr = att.Value;
-                            string alias = att.Attribute("alias")?.Value ?? exprStr;
-                            atts["EXP:" + exprStr] = alias;
-                        }
-                    }
-                    _xmlFilter[type] = atts;
+                    ReadRules(el, atts);
+                    (members ? _memberFilter : _xmlFilter)[type] = atts;
                 }
                 Log.Info("Loaded XML Configuration from {ConfigPath}. Rules={Rules} Whitelist={Whitelist} Blacklist={Blacklist}",
-                    _resolvedConfigPath, _xmlFilter.Count, _includedElements.Count, _excludedAttributes.Count);
+                    _resolvedConfigPath, _xmlFilter.Count + _memberFilter.Count, _includedElements.Count + _includedMembersOf.Count,
+                    _excludedAttributes.Count);
             }
             catch (Exception ex)
             {
                 // Exporting with half the rules would silently produce different files.
                 throw new InvalidDataException("Failed to load XML Configuration " + _resolvedConfigPath + ": " + ex.Message, ex);
+            }
+        }
+
+        /// <summary>Reads Attribute and Expression entries; the value is the alias, or null without one.</summary>
+        private void ReadRules(XElement node, Dictionary<string, string> rules)
+        {
+            foreach (XElement entry in node.Elements())
+            {
+                string text = entry.Value.Trim();
+                if (text.Length == 0) continue;
+
+                string alias = entry.Attribute("alias")?.Value;
+                string key;
+                if (entry.Name == "Attribute") key = text;
+                else if (entry.Name == "Expression")
+                {
+                    key = "EXP:" + text;
+                    alias = alias ?? text;
+                }
+                else continue;
+
+                rules[key] = alias;
+                if (!_xmlEntries.ContainsKey(key)) _xmlEntries.Add(key, new XmlEntryStats());
             }
         }
 
@@ -650,26 +728,23 @@ namespace AttFileDump
 
                 LoadXmlConfig(configDocument);
                 _attributeCache.Clear();
-
-                _dtxrAttr = DbAttribute.GetDbAttribute("DTXR");
-                _mtxxAttr = DbAttribute.GetDbAttribute("MTXX");
-                _flnnAttr = DbAttribute.GetDbAttribute("FLNN");
+                _prunedTypes.Clear();
+                _exportedTypes.Clear();
+                _duplicates = 0;
 
                 DbAttribute skipAttr = null;
                 if (!string.IsNullOrEmpty(_skipAttributeName))
                 {
-                    try { skipAttr = DbAttribute.GetDbAttribute(_skipAttributeName); }
-                    catch (Exception ex)
-                    {
-                        // Without it, elements that should be skipped would be exported.
-                        throw new InvalidOperationException("Skip attribute '" + _skipAttributeName + "' is not a valid attribute.", ex);
-                    }
+                    skipAttr = ResolveAttribute(_skipAttributeName);
+                    // Without it, elements that should be skipped would be exported.
+                    if (skipAttr is null)
+                        throw new InvalidOperationException("Skip attribute '" + _skipAttributeName + "' is not a valid attribute.");
                 }
 
                 Directory.CreateDirectory(_outputDirectory);
 
                 DbElement currentCe = CurrentElement.Element;
-                List<DbElement> sortedRoots = ResolveRoots(currentCe, failedRoots);
+                List<DbElement> sortedRoots = ResolveRoots(currentCe, failedRoots, out Dictionary<string, string> assignedFiles);
                 if (sortedRoots.Count == 0) throw new InvalidOperationException("No valid elements found to export.");
                 rootCount = sortedRoots.Count;
 
@@ -711,54 +786,50 @@ namespace AttFileDump
                 }
                 else
                 {
-                    for (int i = 0; i < sortedRoots.Count; i++)
+                    int rootIndex = 0;
+                    foreach (OutputFile file in PlanFiles(sortedRoots, assignedFiles))
                     {
-                        DbElement root = sortedRoots[i];
-                        string rootName = GetElementName(root);
-                        string fileName = null;
-                        string tempFileName = null;
+                        string rootNames = string.Join(", ", file.Roots.Select(GetElementName));
+                        string fileName = Path.Combine(_outputDirectory, file.Name + ".txt");
+                        string tempFileName = fileName + ".tmp";
+                        int failedBefore = failedRoots.Count;
+                        int startCount = processedCount;
+                        bool written = false;
                         try
                         {
-                            string safeName = SafeNameRegex.Replace(rootName, _nameDelimiter);
-                            if (safeName.StartsWith(_nameDelimiter)) safeName = safeName.Substring(_nameDelimiter.Length);
-
-                            string baseFileName = string.IsNullOrEmpty(_filePrefix)
-                                ? safeName
-                                : $"{_filePrefix}{_nameDelimiter}{safeName}";
-
-                            fileName = Path.Combine(_outputDirectory, $"{baseFileName}.txt");
-                            tempFileName = fileName + ".tmp";
-                            int failedBefore = failedRoots.Count;
-
                             using (StreamWriter writer = new StreamWriter(tempFileName, false, Encoding.UTF8, 81920))
                             {
-                                WriteHeader(writer, root);
-                                ExportRoot(root, i, sortedRoots.Count, writer, processed, skipAttr, ref processedCount, failedRoots,
-                                    completeStep: false);
+                                WriteHeader(writer, file.Roots[0]);
+                                foreach (DbElement root in file.Roots)
+                                    ExportRoot(root, rootIndex++, sortedRoots.Count, writer, processed, skipAttr, ref processedCount,
+                                        failedRoots, completeStep: false);
                             }
 
-                            if (failedRoots.Count != failedBefore)
+                            if (failedRoots.Count == failedBefore)
+                            {
+                                ReplaceFile(tempFileName, fileName);
+                                written = true;
+                                filesWritten++;
+                                Log.Info("Exported {Root} to {FileName}. Elements={Elements}", rootNames, fileName,
+                                    processedCount - startCount);
+                            }
+                            else
                             {
                                 Log.Error(null, "Export of {Root} failed: the previous {FileName} is kept; the partial output is in {TempFile}.",
-                                    rootName, fileName, tempFileName);
-                                Status.Progress.CompleteStep(false);
-                                continue;
+                                    rootNames, fileName, tempFileName);
                             }
-
-                            ReplaceFile(tempFileName, fileName);
-                            filesWritten++;
-                            Log.Info("Exported {Root} to {FileName}. Elements={Elements}", rootName, fileName,
-                                processedCount - _currentRootStartCount);
-                            Status.Progress.CompleteStep(true);
                         }
                         catch (Exception ex)
                         {
-                            // File could not be created or renamed: keep going with the next root.
-                            if (!failedRoots.Contains(rootName)) failedRoots.Add(rootName);
+                            // File could not be created or renamed: keep going with the next file.
+                            foreach (string name in file.Roots.Select(GetElementName))
+                                if (!failedRoots.Contains(name)) failedRoots.Add(name);
                             Log.Error(ex, "Export of {Root} failed: the previous {FileName} is kept; partial output (if any) is in {TempFile}.",
-                                rootName, fileName, tempFileName);
-                            Status.Progress.CompleteStep(false);
+                                rootNames, fileName, tempFileName);
                         }
+
+                        // The whole file is kept or replaced, so its roots succeed or fail together.
+                        foreach (DbElement root in file.Roots) Status.Progress.CompleteStep(written);
                     }
                 }
             }
@@ -770,6 +841,8 @@ namespace AttFileDump
             finally
             {
                 watch.Stop();
+                LogPrunedTypes();
+                LogExportSummary();
                 bool success = runError == null && failedRoots.Count == 0;
                 if (!runStarted) PublishRunStarted(rootCount);
                 PublishRunCompleted(success, rootCount, filesWritten, processedCount, failedRoots, runError, watch.Elapsed);
@@ -807,8 +880,15 @@ namespace AttFileDump
             bool succeeded = false;
             try
             {
+                // Otherwise an empty file would replace the previous one and count as a success.
+                DbElementType rootType = root.GetElementType();
+                DbElementType rootOwnerType = GetOwnerType(root);
+                if (!IsIncluded(rootType, rootOwnerType))
+                    throw new InvalidOperationException("Element type " + rootType.ShortName +
+                        " is not in IncludedElements of the export configuration, so nothing would be exported.");
+
                 processed.Clear();
-                ProcessHierarchy(root, 0, writer, processed, skipAttr, ref processedCount);
+                ProcessHierarchy(root, rootOwnerType, 0, writer, processed, skipAttr, ref processedCount);
                 succeeded = true;
             }
             catch (Exception ex)
@@ -822,12 +902,132 @@ namespace AttFileDump
         }
 
         /// <summary>
-        /// Roots to export. A name below site level exports only that element and its members.
-        /// A root inside another selected root is not exported separately (it is already in the
-        /// owner's file), so no empty files are written. Names that are not found are reported.
+        /// Files in export order. Roots with an assigned file name share the file of that name; every
+        /// other root gets its own file, named after the element.
         /// </summary>
-        private List<DbElement> ResolveRoots(DbElement currentCe, List<string> failedRoots)
+        private List<OutputFile> PlanFiles(List<DbElement> roots, Dictionary<string, string> assignedFiles)
         {
+            var unassigned = new List<DbElement>();
+            var references = new List<string>();
+            var files = new List<OutputFile>();
+            var byName = new Dictionary<string, OutputFile>(StringComparer.OrdinalIgnoreCase);
+            foreach (DbElement root in roots)
+            {
+                string reference = root.GetAsString(DbAttributeInstance.REF);
+                if (!assignedFiles.TryGetValue(reference, out string name))
+                {
+                    unassigned.Add(root);
+                    references.Add(reference);
+                    continue;
+                }
+
+                if (!byName.TryGetValue(name, out OutputFile file))
+                {
+                    file = new OutputFile { Name = name };
+                    byName.Add(name, file);
+                    files.Add(file);
+                }
+                file.Roots.Add(root);
+            }
+
+            var collisions = new List<string>();
+            string[] names = OutputFileNames.Build(unassigned.Select(GetElementName).ToList(), references,
+                _filePrefix, _nameDelimiter, byName.Keys, collisions);
+            for (int i = 0; i < names.Length; i++)
+            {
+                var file = new OutputFile { Name = names[i] };
+                file.Roots.Add(unassigned[i]);
+                files.Add(file);
+            }
+
+            if (collisions.Count > 0)
+                Log.Warn("These elements would share a file name, so their reference number is added to it: {Elements}",
+                    string.Join(", ", collisions));
+            return files;
+        }
+
+        /// <summary>Null for an element without an owner.</summary>
+        private static DbElementType GetOwnerType(DbElement element)
+        {
+            DbElement owner = element.Owner;
+            return owner.IsValid ? owner.GetElementType() : null;
+        }
+
+        /// <summary>Listed by its own type, or as a member ("BRAN MEM") of its owner's type.</summary>
+        private bool IsIncluded(DbElementType type, DbElementType ownerType)
+        {
+            if (_includedElements.Count + _includedMembersOf.Count == 0) return true;
+            return _includedElements.Contains(type) || (!(ownerType is null) && _includedMembersOf.Contains(ownerType));
+        }
+
+        /// <summary>Implied tube is TUBING (TUBI) in the API; TUBE is a separate type.</summary>
+        private static bool IsTube(DbElementType type)
+        {
+            return type == DbElementTypeInstance.TUBING || type == DbElementTypeInstance.TUBE;
+        }
+
+        /// <summary>One line per run, so a type missing from IncludedElements does not go unnoticed.</summary>
+        private void LogPrunedTypes()
+        {
+            if (_prunedTypes.Count == 0) return;
+            try
+            {
+                Log.Warn("Not exported, including everything below them, because the type is not in IncludedElements: {PrunedTypes}",
+                    string.Join(", ", _prunedTypes.OrderByDescending(p => p.Value).Select(p => p.Key.ShortName + "=" + p.Value)));
+            }
+            catch (Exception ex)
+            {
+                // Called while the run is being closed: must not stop the status and log cleanup.
+                Log.Warn("The element types that were not exported could not be listed: {Reason}", ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Counts per element type, and what happened to the attributes and expressions from the XML: an
+        /// entry that was never written is reported with the reason.
+        /// </summary>
+        private void LogExportSummary()
+        {
+            try
+            {
+                if (_exportedTypes.Count == 0) return;
+                Log.Info("Exported element types: {ExportedTypes}",
+                    string.Join(", ", _exportedTypes.OrderByDescending(p => p.Value).Select(p => p.Key.ShortName + "=" + p.Value)));
+
+                if (_duplicates > 0)
+                    Log.Warn("{Count} element(s) were left out because their reference was already exported in the same file.", _duplicates);
+
+                string written = string.Join(", ", _xmlEntries.Where(p => p.Value.Written > 0)
+                    .Select(p => EntryText(p.Key) + "=" + p.Value.Written));
+                if (written.Length > 0) Log.Info("Values written per XML entry: {XmlEntries}", written);
+
+                foreach (KeyValuePair<string, XmlEntryStats> pair in _xmlEntries.Where(p => p.Value.Written == 0))
+                    Log.Warn("XML entry '{XmlEntry}' is not in the output. Unreadable on {Failed} element(s). Reason: {Reason}",
+                        EntryText(pair.Key), pair.Value.Failed,
+                        pair.Value.Reason ?? "no exported element has a value for it");
+            }
+            catch (Exception ex)
+            {
+                // Called while the run is being closed: must not stop the status and log cleanup.
+                Log.Warn("The export summary could not be written: {Reason}", ex.Message);
+            }
+        }
+
+        private static string EntryText(string key)
+        {
+            return key.StartsWith("EXP:", StringComparison.Ordinal) ? key.Substring(4) : key;
+        }
+
+        /// <summary>
+        /// Roots to export. A name below site level exports only that element and its members.
+        /// Every selected element gets its own file, also a zone inside a selected site (the site's file
+        /// contains the zone as well). Only when both go to the same file is the inner one left out, so
+        /// it is not written twice. Names that are not found are reported.
+        /// </summary>
+        /// <param name="assignedFiles">Element reference -> file name, for AddElementToFile.</param>
+        private List<DbElement> ResolveRoots(DbElement currentCe, List<string> failedRoots, out Dictionary<string, string> assignedFiles)
+        {
+            assignedFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var candidates = new List<DbElement>();
 
             if (_useCe)
@@ -852,7 +1052,12 @@ namespace AttFileDump
                     try { ele = DbElement.GetElement(name); }
                     catch (Exception) { /* reported below */ }
 
-                    if (ele != null && ele.IsValid) candidates.Add(ele);
+                    if (ele != null && ele.IsValid)
+                    {
+                        candidates.Add(ele);
+                        if (!_singleFileOutput && _elementFileNames.TryGetValue(name, out string assigned))
+                            assignedFiles[ele.GetAsString(DbAttributeInstance.REF)] = OutputFileNames.FromAssigned(assigned, _nameDelimiter);
+                    }
                     else
                     {
                         failedRoots.Add(name);
@@ -873,10 +1078,15 @@ namespace AttFileDump
             foreach (KeyValuePair<string, DbElement> pair in selected)
             {
                 DbElement owner = pair.Value.Owner;
+                assignedFiles.TryGetValue(pair.Key, out string ownFile);
                 string coveredBy = null;
                 while (owner.IsValid && owner.GetElementType() != DbElementTypeInstance.WORLD)
                 {
-                    if (selected.ContainsKey(owner.GetAsString(DbAttributeInstance.REF)))
+                    string ownerReference = owner.GetAsString(DbAttributeInstance.REF);
+                    assignedFiles.TryGetValue(ownerReference, out string ownerFile);
+                    bool sameFile = _singleFileOutput ||
+                                    (ownFile != null && string.Equals(ownFile, ownerFile, StringComparison.OrdinalIgnoreCase));
+                    if (sameFile && selected.ContainsKey(ownerReference))
                     {
                         coveredBy = GetElementName(owner);
                         break;
@@ -885,7 +1095,7 @@ namespace AttFileDump
                 }
 
                 if (coveredBy != null)
-                    Log.Info("{Element} is inside {Owner}, which is also exported; it has no separate file.",
+                    Log.Info("{Element} is inside {Owner}, which goes to the same file; it is not written twice.",
                         GetElementName(pair.Value), coveredBy);
                 else
                     roots.Add(pair.Value);
@@ -951,10 +1161,17 @@ namespace AttFileDump
                 File.Move(tempFileName, fileName);
         }
 
-        private void ProcessHierarchy(DbElement element, int currentDepth, StreamWriter writer, HashSet<string> processed, DbAttribute skipAttr, ref int processedCount)
+        private void ProcessHierarchy(DbElement element, DbElementType ownerType, int currentDepth, StreamWriter writer, HashSet<string> processed, DbAttribute skipAttr, ref int processedCount)
         {
-            string elRef = element.GetAsString(DbAttributeInstance.REF);
-            if (!processed.Add(elRef)) return;
+            // Implied tube is no database element: it can report the reference of its component (or of the
+            // branch), so the duplicate check on the reference must not be used for it.
+            DbElementType elementType = element.GetElementType();
+            bool isTube = IsTube(elementType);
+            if (!isTube && !processed.Add(element.GetAsString(DbAttributeInstance.REF)))
+            {
+                _duplicates++;
+                return;
+            }
 
             processedCount++;
             if (processedCount % 250000 == 0)
@@ -982,23 +1199,30 @@ namespace AttFileDump
                 }
             }
 
-            DbElementType elementType = element.GetElementType();
-            if (elementType == DbElementTypeInstance.TUBE && !_exportTube) return;
+            if (!_exportTube && isTube) return;
 
-            if (_includedElements.Count > 0 && !_includedElements.Contains(elementType)) return;
-
-            WriteElementData(element, elementType, currentDepth, writer);
-
-            DbElement[] children = element.Members();
-            foreach (DbElement child in children)
+            if (!IsIncluded(elementType, ownerType))
             {
-                ProcessHierarchy(child, currentDepth + 1, writer, processed, skipAttr, ref processedCount);
+                _prunedTypes.TryGetValue(elementType, out int pruned);
+                _prunedTypes[elementType] = pruned + 1;
+                return;
+            }
+
+            _exportedTypes.TryGetValue(elementType, out int exported);
+            _exportedTypes[elementType] = exported + 1;
+            WriteElementData(element, elementType, ownerType, currentDepth, writer);
+
+            // A tube has no members of its own; with a shared reference it could return those of its component.
+            if (!isTube)
+            {
+                foreach (DbElement child in element.Members())
+                    ProcessHierarchy(child, elementType, currentDepth + 1, writer, processed, skipAttr, ref processedCount);
             }
 
             WriteIndentedLine(writer, currentDepth * 2, "END");
         }
 
-        private void WriteElementData(DbElement element, DbElementType elementType, int depth, StreamWriter writer)
+        private void WriteElementData(DbElement element, DbElementType elementType, DbElementType ownerType, int depth, StreamWriter writer)
         {
             int tab = depth * 2;
             int iTab = tab + 2;
@@ -1009,30 +1233,11 @@ namespace AttFileDump
 
             WriteIndentedLine(writer, tab, "NEW " + elementName);
 
-            TypeExportProfile profile = GetCachedProfile(element, elementType);
+            TypeExportProfile profile = GetCachedProfile(element, elementType, ownerType);
 
             if (_strictXmlMode && profile.Attributes.Count == 0) return;
 
-            int maxNameLength = profile.MaxNameLength;
-            bool injectBranchPseudos = false;
-            bool injectTubePseudos = false;
-
-            if (!profile.SuppressPseudos && elementType != DbElementTypeInstance.WORLD)
-            {
-                DbElement owner = element.Owner;
-                if (owner.IsValid && owner.GetElementType() == DbElementTypeInstance.BRANCH)
-                {
-                    injectBranchPseudos = true;
-                    if (4 > maxNameLength) maxNameLength = 4;
-                }
-                if (elementType == DbElementTypeInstance.TUBE)
-                {
-                    injectTubePseudos = true;
-                    if (4 > maxNameLength) maxNameLength = 4;
-                }
-            }
-
-            int attrSize = maxNameLength + 3;
+            int attrSize = profile.MaxNameLength + 3;
             StringBuilder sb = new StringBuilder(128);
 
             foreach (ExportItem exportItem in profile.Attributes)
@@ -1041,43 +1246,43 @@ namespace AttFileDump
 
                 try
                 {
-                    // Use the native method that Rider already verified works!
-                    attrValue = exportItem.IsExpression ? element.EvaluateString(exportItem.DbExpr) :
+                    attrValue = exportItem.IsExpression ? EvaluateExpression(element, exportItem.DbExpr) :
+                        exportItem.Point != null ? element.GetAsString(exportItem.DbAttr, exportItem.Point) :
                         // Standard attribute extraction
                         element.GetAsString(exportItem.DbAttr);
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // If the attribute is unset or the PML expression is invalid for this element,
-                    // silently catch the error and move to the next attribute.
+                    // Not valid or not set for this element: normal for an attribute that applies to
+                    // some types only. Entries from the XML are counted for the summary.
+                    if (exportItem.Stats != null)
+                    {
+                        exportItem.Stats.Failed++;
+                        if (exportItem.Stats.Reason == null) exportItem.Stats.Reason = ex.Message;
+                    }
                     continue;
                 }
 
-                WriteFormattedAttribute(attrValue, exportItem.ExportName, iTab, attrSize, writer, sb);
-            }
-
-            if (injectBranchPseudos)
-            {
-                if (_dtxrAttr != null) WriteSingleAttribute(element, _dtxrAttr, "DTXR", iTab, attrSize, writer, sb);
-                if (_mtxxAttr != null) WriteSingleAttribute(element, _mtxxAttr, "MTXX", iTab, attrSize, writer, sb);
-            }
-            if (injectTubePseudos && _flnnAttr != null)
-            {
-                WriteSingleAttribute(element, _flnnAttr, "FLNN", iTab, attrSize, writer, sb);
+                if (WriteFormattedAttribute(attrValue, exportItem.ExportName, iTab, attrSize, writer, sb) && exportItem.Stats != null)
+                    exportItem.Stats.Written++;
             }
         }
 
-        private void WriteSingleAttribute(DbElement element, DbAttribute attr, string exportName, int iTab, int attrSize, StreamWriter writer, StringBuilder sb)
+        /// <summary>EvaluateString only accepts text expressions; EvaluateAsString also numbers, words, references.</summary>
+        private static string EvaluateExpression(DbElement element, DbExpression expression)
         {
-            string attrValue;
-            try { attrValue = element.GetAsString(attr); }
-            catch { return; }
-            WriteFormattedAttribute(attrValue, exportName, iTab, attrSize, writer, sb);
+            if (expression.Type == DbExpressionType.TEXT)
+            {
+                try { return element.EvaluateString(expression); }
+                catch (Exception) { /* tried as any type below */ }
+            }
+            return element.EvaluateAsString(expression);
         }
 
-        private void WriteFormattedAttribute(string attrValue, string exportName, int iTab, int attrSize, StreamWriter writer, StringBuilder sb)
+        /// <summary>False when there was nothing to write (empty, or unset and unsets are off).</summary>
+        private bool WriteFormattedAttribute(string attrValue, string exportName, int iTab, int attrSize, StreamWriter writer, StringBuilder sb)
         {
-            if (string.IsNullOrEmpty(attrValue)) return;
+            if (string.IsNullOrEmpty(attrValue)) return false;
 
             if (ShouldExportAttribute(attrValue, _exportUnsets))
             {
@@ -1103,138 +1308,148 @@ namespace AttFileDump
                 sb.Replace("DOLLARL", "$$L");
 
                 writer.WriteLine(sb.ToString());
+                return true;
             }
+            return false;
         }
 
-        private TypeExportProfile GetCachedProfile(DbElement element, DbElementType type)
+        private TypeExportProfile GetCachedProfile(DbElement element, DbElementType type, DbElementType ownerType)
         {
-            if (_attributeCache.TryGetValue(type, out TypeExportProfile profile)) return profile;
+            bool hasMemberRules = !(ownerType is null) && _memberFilter.ContainsKey(ownerType);
+            var cacheKey = (type, hasMemberRules ? ownerType : null);
+            if (_attributeCache.TryGetValue(cacheKey, out TypeExportProfile profile)) return profile;
+
+            // Most specific rule wins: type, then "owner MEM", then IncludedAttributes.
+            var rules = new Dictionary<string, string>(_globalAttributes, StringComparer.OrdinalIgnoreCase);
+            if (hasMemberRules)
+                foreach (KeyValuePair<string, string> rule in _memberFilter[ownerType]) rules[rule.Key] = rule.Value;
+            if (_xmlFilter != null && _xmlFilter.TryGetValue(type, out Dictionary<string, string> typeRules))
+                foreach (KeyValuePair<string, string> rule in typeRules) rules[rule.Key] = rule.Value;
 
             profile = new TypeExportProfile();
-            bool hasXml = _xmlFilter != null;
-            bool isInXml = hasXml && _xmlFilter.ContainsKey(type);
+            var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            var combinedRules = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-            if (hasXml)
+            // XML attributes by attribute, so a rule matches with the full and with the abbreviated name.
+            var xmlAttributes = new Dictionary<DbAttribute, string>();
+            var xmlKeys = new Dictionary<DbAttribute, string>();
+            foreach (KeyValuePair<string, string> rule in rules)
             {
-                foreach (var kvp in _globalAttributes)
-                {
-                    combinedRules[kvp.Key] = kvp.Value;
-                }
+                if (rule.Key.StartsWith("EXP:", StringComparison.Ordinal)) continue;
+                if (AttributeNames.TryParsePointBore(rule.Key, out _)) continue; // added below
 
-                if (isInXml)
+                DbAttribute attribute = ResolveAttribute(rule.Key);
+                if (attribute is null)
+                    SetReason(rule.Key, rule.Key.Any(char.IsWhiteSpace)
+                        ? "not an attribute name; use <Expression> for an expression such as NAME OF SITE"
+                        : "unknown attribute");
+                else if (_excludedAttributes.Contains(attribute))
+                    SetReason(rule.Key, "also listed in ExcludedAttributes");
+                else
                 {
-                    foreach (var kvp in _xmlFilter[type])
-                    {
-                        combinedRules[kvp.Key] = kvp.Value; // Overwrite globals with element specific rules
-                    }
-                }
-            }
-
-            bool hasCombinedRules = combinedRules.Count > 0;
-
-            if (_strictXmlMode)
-            {
-                // SCENARIO 3: Strict Mode (ONLY XML attributes)
-                if (hasCombinedRules)
-                {
-                    profile.SuppressPseudos = true;
-                    foreach (var kvp in combinedRules)
-                    {
-                        if (kvp.Key.StartsWith("EXP:"))
-                        {
-                            string exprStr = kvp.Key.Substring(4);
-                            try
-                            {
-                                DbExpression expr = DbExpression.Parse(exprStr);
-                                profile.Attributes.Add(new ExportItem(expr, kvp.Value));
-                            }
-                            catch (Exception ex){ Log.Warn("Invalid PML Expression '{Expression}': {Reason}", exprStr, ex.Message); }
-                        }
-                        else
-                        {
-                            DbAttribute explicitAttr = TryGetAttribute(kvp.Key, type);
-                            if (explicitAttr != null && !_excludedAttributes.Contains(explicitAttr))
-                                profile.Attributes.Add(new ExportItem(explicitAttr, kvp.Value));
-                        }
-                    }
+                    xmlAttributes[attribute] = rule.Value;
+                    xmlKeys[attribute] = rule.Key;
                 }
             }
-            else
-            {
-                // SCENARIOS 1 & 2: Non-Strict Mode (Default attributes + XML overrides/additions)
-                DbAttribute[] rawAttrs = element.GetAttributes();
-                HashSet<string> processedAttrs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                foreach (DbAttribute attr in rawAttrs)
+            // Non-strict: all attributes of the element first. Strict: only what the XML lists.
+            if (!_strictXmlMode)
+            {
+                foreach (DbAttribute attr in element.GetAttributes())
                 {
-                    if (attr.Type == DbAttributeType.STRINGARRAY) continue;
                     if (_excludedAttributes.Contains(attr)) continue;
+                    if (attr.Type == DbAttributeType.STRINGARRAY) continue;
 
-                    processedAttrs.Add(attr.Name);
-
-                    if (hasCombinedRules && combinedRules.TryGetValue(attr.Name, out string alias))
+                    XmlEntryStats stats = null;
+                    if (xmlAttributes.TryGetValue(attr, out string alias))
                     {
-                        profile.Attributes.Add(new ExportItem(attr, alias));
+                        stats = _xmlEntries[xmlKeys[attr]];
+                        xmlKeys.Remove(attr); // done; the rest is added below
                     }
-                    else
-                    {
-                        profile.Attributes.Add(new ExportItem(attr, attr.Name.ToUpper()));
-                    }
+                    profile.Attributes.Add(new ExportItem(attr, alias ?? GetLabel(attr, usedNames), stats));
                 }
+            }
 
-                // If admin added custom UDA keys in XML that weren't caught by the raw GetAttributes() array
-                if (hasCombinedRules)
+            // The other XML entries, in XML order.
+            Dictionary<string, DbAttribute> remaining = xmlKeys.ToDictionary(p => p.Value, p => p.Key, StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, string> rule in rules)
+            {
+                if (remaining.TryGetValue(rule.Key, out DbAttribute attribute))
                 {
-                    foreach (var kvp in combinedRules)
+                    profile.Attributes.Add(new ExportItem(attribute, rule.Value ?? GetLabel(attribute, usedNames), _xmlEntries[rule.Key]));
+                }
+                else if (AttributeNames.TryParsePointBore(rule.Key, out int point))
+                {
+                    var qualifier = new DbQualifier();
+                    qualifier.Add(point);
+                    profile.Attributes.Add(new ExportItem(DbAttributeInstance.PPBO, rule.Value ?? "P" + point + "BORE",
+                        _xmlEntries[rule.Key], qualifier));
+                }
+                else if (rule.Key.StartsWith("EXP:", StringComparison.Ordinal))
+                {
+                    try
                     {
-                        if (kvp.Key.StartsWith("EXP:"))
-                        {
-                            string exprStr = kvp.Key.Substring(4);
-                            try
-                            {
-                                DbExpression expr = DbExpression.Parse(exprStr);
-                                profile.Attributes.Add(new ExportItem(expr, kvp.Value));
-                            }
-                            catch (Exception ex){ Log.Warn("Invalid PML Expression '{Expression}': {Reason}", exprStr, ex.Message); }
-                        }
-                        else
-                        {
-                            if (!processedAttrs.Contains(kvp.Key))
-                            {
-                                DbAttribute explicitAttr = TryGetAttribute(kvp.Key, type);
-                                if (explicitAttr != null && !_excludedAttributes.Contains(explicitAttr))
-                                    profile.Attributes.Add(new ExportItem(explicitAttr, kvp.Value));
-                            }
-                        }
+                        profile.Attributes.Add(new ExportItem(DbExpression.Parse(rule.Key.Substring(4)), rule.Value, _xmlEntries[rule.Key]));
                     }
+                    catch (Exception ex) { SetReason(rule.Key, "invalid PML expression: " + ex.Message); }
                 }
             }
 
             if (profile.Attributes.Count > 0)
-            {
                 profile.MaxNameLength = profile.Attributes.Max(a => a.ExportName.Length);
-            }
 
-            _attributeCache[type] = profile;
+            _attributeCache[cacheKey] = profile;
             return profile;
         }
 
-        /// <summary>
-        /// Resolves an attribute named in the XML. An unknown name (e.g. a mistyped UDA) is skipped
-        /// with a warning instead of stopping the export; profiles are cached per type, so the
-        /// warning appears once per element type.
-        /// </summary>
-        private static DbAttribute TryGetAttribute(string name, DbElementType type)
+        private void SetReason(string key, string reason)
         {
-            try { return DbAttribute.GetDbAttribute(name); }
-            catch (Exception ex)
+            XmlEntryStats stats = _xmlEntries[key];
+            if (stats.Reason == null) stats.Reason = reason;
+        }
+
+        /// <summary>
+        /// Full name (Description), as ATTLIST and Q ATT show it in PML, or the abbreviated name (DESC). The
+        /// full name is the query text of the attribute; the .NET ATTLIS and Name are abbreviated.
+        /// </summary>
+        /// <param name="usedNames">Full names already used for this element type; a second attribute
+        /// with the same full name keeps its abbreviated name.</param>
+        private string GetLabel(DbAttribute attribute, HashSet<string> usedNames)
+        {
+            if (_fullAttributeNames)
             {
-                Log.Warn("Attribute {Attribute} from the XML could not be resolved for {ElementType} ({Reason}); it is skipped.",
-                    name, type, ex.Message);
-                return null;
+                try
+                {
+                    string fullName = attribute.QueryText?.Trim();
+                    if (!string.IsNullOrEmpty(fullName) && usedNames.Add(fullName)) return fullName;
+                }
+                catch (Exception) { /* the abbreviated name is used */ }
             }
+            return attribute.Name.ToUpper();
+        }
+
+        /// <summary>
+        /// Null for an unknown name. The API does not document whether it throws, returns null or
+        /// returns an invalid object, so all three are handled.
+        /// </summary>
+        private static DbAttribute ResolveAttribute(string name)
+        {
+            try
+            {
+                DbAttribute attribute = DbAttribute.GetDbAttribute(name.Trim());
+                return attribute is null || !attribute.IsValid ? null : attribute;
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>Null for an unknown name, see <see cref="ResolveAttribute"/>.</summary>
+        private static DbElementType ResolveElementType(string name)
+        {
+            try
+            {
+                DbElementType type = DbElementType.GetElementType(name.Trim());
+                return type is null || !type.IsValid ? null : type;
+            }
+            catch (Exception) { return null; }
         }
 
         private int GetDepthFromWorld(DbElement element)
@@ -1268,6 +1483,9 @@ namespace AttFileDump
         private string ProcessAttributeValue(string value)
         {
             string trimmed = value.Trim();
+            // One line per attribute: a line break inside a value would break the file format.
+            if (trimmed.IndexOfAny(LineBreaks) >= 0)
+                trimmed = trimmed.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
             if (trimmed.Contains("$$V") || trimmed.Contains("$$v") || trimmed.Contains("|") || trimmed.Contains("$$L"))
             {
                 return trimmed.Replace("$$V", "V").Replace("$$v", "v").Replace("|", "||").Replace("$$L", "DOLLARL");

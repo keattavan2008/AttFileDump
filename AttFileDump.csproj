@@ -67,6 +67,10 @@
       <HintPath>$(AvevaDllDir)Aveva.Core.Database.Filters.dll</HintPath>
       <Private>False</Private>
     </Reference>
+    <Reference Include="Aveva.Core.Geometry">
+      <HintPath>$(AvevaDllDir)Aveva.Core.Geometry.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
     <Reference Include="Aveva.Core.Presentation">
       <HintPath>$(AvevaDllDir)Aveva.Core.Presentation.dll</HintPath>
       <Private>False</Private>
@@ -88,6 +92,9 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="AttDump.cs" />
+    <Compile Include="AttributeNames.cs" />
+    <Compile Include="ElementTypeName.cs" />
+    <Compile Include="OutputFileNames.cs" />
     <Compile Include="Properties\AssemblyInfo.cs"/>
   </ItemGroup>
   <!--
