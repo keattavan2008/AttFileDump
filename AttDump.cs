@@ -131,7 +131,11 @@ namespace AttFileDump
 
         private class TypeExportProfile
         {
-            public readonly List<ExportItem> Attributes = new List<ExportItem>();
+            /// <summary>
+            /// One entry per output line. XML entries with the same alias share a line: they are tried in
+            /// order (most specific first) and the first with a value is written.
+            /// </summary>
+            public readonly List<ExportItem[]> Lines = new List<ExportItem[]>();
             public int MaxNameLength;
         }
 
@@ -421,6 +425,9 @@ namespace AttFileDump
     <Attribute alias=""Tube Length"">TULE</Attribute>
     <Attribute alias=""Cut Length"">CLLE</Attribute>
     <Expression alias=""Site Name"">NAME OF SITE</Expression>
+    <!-- Same alias = one line: the first entry with a value is written, the others are skipped. -->
+    <Expression alias=""General purpose"">PURP OF SUBE</Expression>
+    <Expression alias=""General purpose"">PURP OF SITE</Expression>
   </IncludedAttributes>
 
   <Element type=""EQUI"">
@@ -1235,36 +1242,56 @@ namespace AttFileDump
 
             TypeExportProfile profile = GetCachedProfile(element, elementType, ownerType);
 
-            if (_strictXmlMode && profile.Attributes.Count == 0) return;
+            if (_strictXmlMode && profile.Lines.Count == 0) return;
 
             int attrSize = profile.MaxNameLength + 3;
             StringBuilder sb = new StringBuilder(128);
 
-            foreach (ExportItem exportItem in profile.Attributes)
+            foreach (ExportItem[] line in profile.Lines)
             {
-                string attrValue;
+                // Entries with the same alias: the first with a value is written, the others are skipped.
+                // An unset value is kept in case none of the others has a value either.
+                string attrValue = null;
+                ExportItem source = line[0];
 
-                try
+                foreach (ExportItem exportItem in line)
                 {
-                    attrValue = exportItem.IsExpression ? EvaluateExpression(element, exportItem.DbExpr) :
-                        exportItem.Point != null ? element.GetAsString(exportItem.DbAttr, exportItem.Point) :
-                        // Standard attribute extraction
-                        element.GetAsString(exportItem.DbAttr);
-                }
-                catch (Exception ex)
-                {
-                    // Not valid or not set for this element: normal for an attribute that applies to
-                    // some types only. Entries from the XML are counted for the summary.
-                    if (exportItem.Stats != null)
+                    string value;
+                    try
                     {
-                        exportItem.Stats.Failed++;
-                        if (exportItem.Stats.Reason == null) exportItem.Stats.Reason = ex.Message;
+                        value = exportItem.IsExpression ? EvaluateExpression(element, exportItem.DbExpr) :
+                            exportItem.Point != null ? element.GetAsString(exportItem.DbAttr, exportItem.Point) :
+                            // Standard attribute extraction
+                            element.GetAsString(exportItem.DbAttr);
                     }
-                    continue;
+                    catch (Exception ex)
+                    {
+                        // Not valid or not set for this element: normal for an attribute that applies to
+                        // some types only. Entries from the XML are counted for the summary.
+                        if (exportItem.Stats != null)
+                        {
+                            exportItem.Stats.Failed++;
+                            if (exportItem.Stats.Reason == null) exportItem.Stats.Reason = ex.Message;
+                        }
+                        continue;
+                    }
+
+                    if (string.IsNullOrEmpty(value)) continue;
+                    if (!IgnoreValues.Contains(value))
+                    {
+                        attrValue = value;
+                        source = exportItem;
+                        break;
+                    }
+                    if (attrValue == null)
+                    {
+                        attrValue = value;
+                        source = exportItem;
+                    }
                 }
 
-                if (WriteFormattedAttribute(attrValue, exportItem.ExportName, iTab, attrSize, writer, sb) && exportItem.Stats != null)
-                    exportItem.Stats.Written++;
+                if (attrValue != null && WriteFormattedAttribute(attrValue, source.ExportName, iTab, attrSize, writer, sb) && source.Stats != null)
+                    source.Stats.Written++;
             }
         }
 
@@ -1320,13 +1347,16 @@ namespace AttFileDump
             if (_attributeCache.TryGetValue(cacheKey, out TypeExportProfile profile)) return profile;
 
             // Most specific rule wins: type, then "owner MEM", then IncludedAttributes.
+            // Section of each rule: 0 = element type, 1 = "owner MEM", 2 = IncludedAttributes.
             var rules = new Dictionary<string, string>(_globalAttributes, StringComparer.OrdinalIgnoreCase);
+            var sections = rules.Keys.ToDictionary(k => k, k => 2, StringComparer.OrdinalIgnoreCase);
             if (hasMemberRules)
-                foreach (KeyValuePair<string, string> rule in _memberFilter[ownerType]) rules[rule.Key] = rule.Value;
+                foreach (KeyValuePair<string, string> rule in _memberFilter[ownerType]) { rules[rule.Key] = rule.Value; sections[rule.Key] = 1; }
             if (_xmlFilter != null && _xmlFilter.TryGetValue(type, out Dictionary<string, string> typeRules))
-                foreach (KeyValuePair<string, string> rule in typeRules) rules[rule.Key] = rule.Value;
+                foreach (KeyValuePair<string, string> rule in typeRules) { rules[rule.Key] = rule.Value; sections[rule.Key] = 0; }
 
             profile = new TypeExportProfile();
+            var items = new List<ExportItem>();
             var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             // XML attributes by attribute, so a rule matches with the full and with the abbreviated name.
@@ -1365,7 +1395,7 @@ namespace AttFileDump
                         stats = _xmlEntries[xmlKeys[attr]];
                         xmlKeys.Remove(attr); // done; the rest is added below
                     }
-                    profile.Attributes.Add(new ExportItem(attr, alias ?? GetLabel(attr, usedNames), stats));
+                    items.Add(new ExportItem(attr, alias ?? GetLabel(attr, usedNames), stats));
                 }
             }
 
@@ -1375,27 +1405,50 @@ namespace AttFileDump
             {
                 if (remaining.TryGetValue(rule.Key, out DbAttribute attribute))
                 {
-                    profile.Attributes.Add(new ExportItem(attribute, rule.Value ?? GetLabel(attribute, usedNames), _xmlEntries[rule.Key]));
+                    items.Add(new ExportItem(attribute, rule.Value ?? GetLabel(attribute, usedNames), _xmlEntries[rule.Key]));
                 }
                 else if (AttributeNames.TryParsePointBore(rule.Key, out int point))
                 {
                     var qualifier = new DbQualifier();
                     qualifier.Add(point);
-                    profile.Attributes.Add(new ExportItem(DbAttributeInstance.PPBO, rule.Value ?? "P" + point + "BORE",
+                    items.Add(new ExportItem(DbAttributeInstance.PPBO, rule.Value ?? "P" + point + "BORE",
                         _xmlEntries[rule.Key], qualifier));
                 }
                 else if (rule.Key.StartsWith("EXP:", StringComparison.Ordinal))
                 {
                     try
                     {
-                        profile.Attributes.Add(new ExportItem(DbExpression.Parse(rule.Key.Substring(4)), rule.Value, _xmlEntries[rule.Key]));
+                        items.Add(new ExportItem(DbExpression.Parse(rule.Key.Substring(4)), rule.Value, _xmlEntries[rule.Key]));
                     }
                     catch (Exception ex) { SetReason(rule.Key, "invalid PML expression: " + ex.Message); }
                 }
             }
 
-            if (profile.Attributes.Count > 0)
-                profile.MaxNameLength = profile.Attributes.Max(a => a.ExportName.Length);
+            // XML entries with the same alias share one output line, at the place of the first of them.
+            // Their order on the line: element type, then "owner MEM", then IncludedAttributes, each in XML order.
+            var order = new Dictionary<XmlEntryStats, int>();
+            int index = 0;
+            foreach (string key in rules.Keys)
+                if (_xmlEntries.TryGetValue(key, out XmlEntryStats entry)) order[entry] = sections[key] * 100000 + index++;
+
+            var lines = new List<List<ExportItem>>();
+            var lineByAlias = new Dictionary<string, List<ExportItem>>(StringComparer.OrdinalIgnoreCase);
+            foreach (ExportItem item in items)
+            {
+                if (item.Stats != null && lineByAlias.TryGetValue(item.ExportName, out List<ExportItem> line))
+                {
+                    line.Add(item);
+                    continue;
+                }
+                line = new List<ExportItem> { item };
+                lines.Add(line);
+                if (item.Stats != null) lineByAlias[item.ExportName] = line;
+            }
+            foreach (List<ExportItem> line in lines)
+                profile.Lines.Add(line.Count == 1 ? line.ToArray() : line.OrderBy(i => order[i.Stats]).ToArray());
+
+            if (profile.Lines.Count > 0)
+                profile.MaxNameLength = profile.Lines.Max(l => l[0].ExportName.Length);
 
             _attributeCache[cacheKey] = profile;
             return profile;

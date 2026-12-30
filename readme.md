@@ -220,6 +220,19 @@ endhandle
 - **`Attribute` or `Expression`:** use `<Attribute>` for a single attribute of the element itself and
   `<Expression>` for anything else, such as `PURP OF SITE`. Under `IncludedAttributes` an entry applies to all
   element types; under `<Element type="EQUI">` only to `EQUI`.
+- **Same alias = one line, first value wins:** entries with the same `alias` give one output line.
+  They are tried in order (the element type first, then `MEM`, then `IncludedAttributes`, each in XML
+  order) and the first that has a value is written; the others are skipped for that element. An entry
+  fails when it gives an error (`PURP OF SUBE` on an element with no SUBE above it) or an empty or unset
+  value; then the next is tried. Example: one "General purpose" line, from the SUBE at any depth, else
+  from the SITE:
+
+  ```xml
+  <IncludedAttributes>
+    <Expression alias="General purpose">PURP OF SUBE</Expression>
+    <Expression alias="General purpose">PURP OF SITE</Expression>
+  </IncludedAttributes>
+  ```
 - **P-point bores:** `<Attribute>P1BORE</Attribute>` (P2BORE, P3BORE, ...) writes the bore of that
   p-point. Put them under `<Element type="BRAN MEM">`, so they are only read for branch members.
 - **Line breaks** inside a value are written as a space, so every attribute stays on one line.

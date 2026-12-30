@@ -3,6 +3,15 @@
 All notable changes to this project, newest version first.
 Entries up to 2026-12-01 were written afterwards from the Git history.
 
+## 2.10.0.0 - 2026-12-30
+
+### Changed
+- XML entries with the same `alias` give one output line: they are tried in order (element type, then
+  `MEM`, then `IncludedAttributes`, each in XML order) and the first with a value is written. An entry
+  that gives an error or an empty or unset value falls through to the next. Before, every entry was
+  written, so `PURP OF SUBE` and `PURP OF SITE` with the alias "General purpose" gave two lines on every
+  member of a SUBE.
+
 ## 2.9.4.0 - 2026-12-28
 
 ### Removed
