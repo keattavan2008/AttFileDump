@@ -3,6 +3,15 @@
 All notable changes to this project, newest version first.
 Entries up to 2026-12-01 were written afterwards from the Git history.
 
+## 2.10.1.0 - 2026-12-30
+
+### Fixed
+- `<Element type="...">` always takes precedence. When it repeats entries of `IncludedAttributes` that share
+  an alias, they are tried in the order of the element type; before, the order of `IncludedAttributes` was
+  used. The same applies to `MEM` entries.
+- An attribute listed with its full name in one section and its abbreviated name in another (`Description` and
+  `DESC`) now uses the alias of the most specific section.
+
 ## 2.10.0.0 - 2026-12-30
 
 ### Changed

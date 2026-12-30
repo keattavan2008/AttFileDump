@@ -1347,13 +1347,21 @@ namespace AttFileDump
             if (_attributeCache.TryGetValue(cacheKey, out TypeExportProfile profile)) return profile;
 
             // Most specific rule wins: type, then "owner MEM", then IncludedAttributes.
-            // Section of each rule: 0 = element type, 1 = "owner MEM", 2 = IncludedAttributes.
             var rules = new Dictionary<string, string>(_globalAttributes, StringComparer.OrdinalIgnoreCase);
-            var sections = rules.Keys.ToDictionary(k => k, k => 2, StringComparer.OrdinalIgnoreCase);
-            if (hasMemberRules)
-                foreach (KeyValuePair<string, string> rule in _memberFilter[ownerType]) { rules[rule.Key] = rule.Value; sections[rule.Key] = 1; }
+            var precedence = new List<string>(); // keys, most specific section first, each section in XML order
             if (_xmlFilter != null && _xmlFilter.TryGetValue(type, out Dictionary<string, string> typeRules))
-                foreach (KeyValuePair<string, string> rule in typeRules) { rules[rule.Key] = rule.Value; sections[rule.Key] = 0; }
+                precedence.AddRange(typeRules.Keys);
+            else
+                typeRules = null;
+            if (hasMemberRules)
+            {
+                precedence.AddRange(_memberFilter[ownerType].Keys);
+                foreach (KeyValuePair<string, string> rule in _memberFilter[ownerType]) rules[rule.Key] = rule.Value;
+            }
+            if (typeRules != null)
+                foreach (KeyValuePair<string, string> rule in typeRules) rules[rule.Key] = rule.Value;
+            precedence.AddRange(_globalAttributes.Keys);
+            precedence = precedence.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
             profile = new TypeExportProfile();
             var items = new List<ExportItem>();
@@ -1362,22 +1370,22 @@ namespace AttFileDump
             // XML attributes by attribute, so a rule matches with the full and with the abbreviated name.
             var xmlAttributes = new Dictionary<DbAttribute, string>();
             var xmlKeys = new Dictionary<DbAttribute, string>();
-            foreach (KeyValuePair<string, string> rule in rules)
+            foreach (string key in precedence)
             {
-                if (rule.Key.StartsWith("EXP:", StringComparison.Ordinal)) continue;
-                if (AttributeNames.TryParsePointBore(rule.Key, out _)) continue; // added below
+                if (key.StartsWith("EXP:", StringComparison.Ordinal)) continue;
+                if (AttributeNames.TryParsePointBore(key, out _)) continue; // added below
 
-                DbAttribute attribute = ResolveAttribute(rule.Key);
+                DbAttribute attribute = ResolveAttribute(key);
                 if (attribute is null)
-                    SetReason(rule.Key, rule.Key.Any(char.IsWhiteSpace)
+                    SetReason(key, key.Any(char.IsWhiteSpace)
                         ? "not an attribute name; use <Expression> for an expression such as NAME OF SITE"
                         : "unknown attribute");
                 else if (_excludedAttributes.Contains(attribute))
-                    SetReason(rule.Key, "also listed in ExcludedAttributes");
-                else
+                    SetReason(key, "also listed in ExcludedAttributes");
+                else if (!xmlAttributes.ContainsKey(attribute)) // DESC and Description are one attribute
                 {
-                    xmlAttributes[attribute] = rule.Value;
-                    xmlKeys[attribute] = rule.Key;
+                    xmlAttributes[attribute] = rules[key];
+                    xmlKeys[attribute] = key;
                 }
             }
 
@@ -1427,9 +1435,8 @@ namespace AttFileDump
             // XML entries with the same alias share one output line, at the place of the first of them.
             // Their order on the line: element type, then "owner MEM", then IncludedAttributes, each in XML order.
             var order = new Dictionary<XmlEntryStats, int>();
-            int index = 0;
-            foreach (string key in rules.Keys)
-                if (_xmlEntries.TryGetValue(key, out XmlEntryStats entry)) order[entry] = sections[key] * 100000 + index++;
+            foreach (string key in precedence)
+                if (_xmlEntries.TryGetValue(key, out XmlEntryStats entry)) order[entry] = order.Count;
 
             var lines = new List<List<ExportItem>>();
             var lineByAlias = new Dictionary<string, List<ExportItem>>(StringComparer.OrdinalIgnoreCase);
